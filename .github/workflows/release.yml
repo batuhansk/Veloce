@@ -1,0 +1,147 @@
+name: Release
+
+# Run from the Actions tab with the version to publish. The workflow tests the
+# current main, builds the XCFramework, points Package.swift at it, commits
+# and tags the result, and publishes a GitHub release with the archive and
+# notes taken from CHANGELOG.md. A final job resolves the new tag from a clean
+# package to prove the published checksum and URL work.
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, for example 1.2.0
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    name: Validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Check version
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          if [[ "${GITHUB_REF}" != "refs/heads/main" ]]; then
+            echo "::error::Releases are cut from main."; exit 1
+          fi
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::'$VERSION' is not a semantic version."; exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::Tag $VERSION already exists."; exit 1
+          fi
+          if ! grep -q "^## \[$VERSION\]" CHANGELOG.md; then
+            echo "::error::CHANGELOG.md has no '## [$VERSION]' section."; exit 1
+          fi
+
+  test:
+    name: Test
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  publish:
+    name: Publish
+    needs: test
+    runs-on: macos-26
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Build XCFramework
+        id: build
+        run: |
+          scripts/build-xcframework.sh --zip | tee build.log
+          echo "checksum=$(tail -n 1 build.log)" >> "$GITHUB_OUTPUT"
+      - name: Test against the built archive
+        env:
+          VELOCE_LOCAL_CORE: "1"
+        run: swift test
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: VeloceCore.xcframework.zip
+      - name: Update Package.swift
+        env:
+          CHECKSUM: ${{ steps.build.outputs.checksum }}
+        run: |
+          [[ "$CHECKSUM" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::Bad checksum '$CHECKSUM'"; exit 1; }
+          sed -i '' -E "s/^let version = \".*\"$/let version = \"$VERSION\"/" Package.swift
+          sed -i '' -E "s/^let checksum = \".*\"$/let checksum = \"$CHECKSUM\"/" Package.swift
+          grep -q "^let version = \"$VERSION\"$" Package.swift
+          grep -q "^let checksum = \"$CHECKSUM\"$" Package.swift
+          git diff
+      - name: Commit and tag
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "Release $VERSION"
+          git tag -a "$VERSION" -m "Veloce $VERSION"
+          git push --atomic origin HEAD:main "refs/tags/$VERSION"
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v v="$VERSION" '
+            $0 ~ "^## \\[" v "\\]" { found = 1; next }
+            found && /^## \[/ { exit }
+            found { print }
+          ' CHANGELOG.md > notes.md
+          prerelease=()
+          [[ "$VERSION" == *-* ]] && prerelease=(--prerelease)
+          gh release create "$VERSION" VeloceCore.xcframework.zip \
+            --title "$VERSION" --notes-file notes.md --verify-tag "${prerelease[@]}"
+
+  verify:
+    name: Verify published package
+    needs: publish
+    runs-on: macos-26
+    steps:
+      - name: Resolve and build from the new tag
+        env:
+          VERSION: ${{ inputs.version }}
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+        run: |
+          mkdir -p Consumer/Sources/Consumer && cd Consumer
+          cat > Package.swift <<MANIFEST
+          // swift-tools-version: 6.0
+          import PackageDescription
+          let package = Package(
+              name: "Consumer",
+              platforms: [.macOS(.v12)],
+              dependencies: [.package(url: "$REPO", exact: "$VERSION")],
+              targets: [.executableTarget(name: "Consumer", dependencies: [.product(name: "Veloce", package: "Veloce")])]
+          )
+          MANIFEST
+          cat > Sources/Consumer/main.swift <<'SOURCE'
+          import Veloce
+          let regex = try Regex(#"(?<n>\d+)"#)
+          precondition(regex.firstMatch(in: "v42")?["n"] == "42")
+          print("ok")
+          SOURCE
+          swift run
+
+  docs:
+    name: Docs
+    needs: verify
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+    with:
+      ref: ${{ inputs.version }}

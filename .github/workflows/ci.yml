@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_call:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  VELOCE_LOCAL_CORE: "1"
+
+jobs:
+  core:
+    name: Rust core
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            rust/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml', 'rust/Cargo.lock') }}
+      - name: Format
+        run: cargo fmt --manifest-path rust/Cargo.toml --check
+      - name: Clippy
+        run: cargo clippy --manifest-path rust/Cargo.toml --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --manifest-path rust/Cargo.toml --locked
+      - name: Build XCFramework
+        run: scripts/build-xcframework.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: VeloceCore.xcframework
+          path: VeloceCore.xcframework
+          retention-days: 7
+
+  macos:
+    name: macOS (${{ matrix.runner }})
+    needs: core
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # macos-15 covers the oldest toolchain the manifest allows (Swift 6.0+).
+        runner: [macos-15, macos-26]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: VeloceCore.xcframework
+          path: VeloceCore.xcframework
+      - run: swift --version
+      - name: Test
+        run: swift test
+      - name: Test (release)
+        run: swift test -c release
+      - name: Test (Address Sanitizer)
+        run: swift test --sanitize=address
+      - name: Test (Thread Sanitizer)
+        run: swift test --sanitize=thread
+      - name: Build benchmarks
+        run: swift build -c release --package-path Benchmarks
+
+  apple:
+    name: iOS and Mac Catalyst
+    needs: core
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: VeloceCore.xcframework
+          path: VeloceCore.xcframework
+      - name: Test on iOS Simulator
+        run: |
+          device=$(xcrun simctl list devices available --json \
+            | jq -r '[.devices | to_entries[] | select(.key | contains("iOS")) | .value[] | select(.name | startswith("iPhone"))][0].udid')
+          xcodebuild test -scheme Veloce -destination "id=$device" -quiet
+      - name: Build for iOS
+        run: xcodebuild build -scheme Veloce -destination 'generic/platform=iOS' -quiet
+      - name: Build for Mac Catalyst
+        run: xcodebuild build -scheme Veloce -destination 'generic/platform=macOS,variant=Mac Catalyst' -quiet
+      - name: Build documentation
+        run: |
+          xcodebuild docbuild -scheme Veloce -destination 'generic/platform=macOS' \
+            -derivedDataPath .build/docs OTHER_DOCC_FLAGS=--warnings-as-errors -quiet

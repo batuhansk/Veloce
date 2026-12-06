@@ -1,0 +1,4 @@
+module VeloceCore {
+    header "veloce_core.h"
+    export *
+}

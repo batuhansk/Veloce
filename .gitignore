@@ -1,0 +1,15 @@
+.DS_Store
+/.build/
+/.swiftpm/
+/Package.resolved
+/Benchmarks/.build/
+/Benchmarks/.swiftpm/
+/Benchmarks/Package.resolved
+xcuserdata/
+DerivedData/
+
+/rust/target/
+
+# Produced by scripts/build-xcframework.sh
+/VeloceCore.xcframework/
+/VeloceCore.xcframework.zip
