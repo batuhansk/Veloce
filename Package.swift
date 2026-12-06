@@ -4,8 +4,8 @@ import Foundation
 
 // The release workflow rewrites these two lines; edit them only by hand when
 // cutting a release outside CI.
-let version = "0.0.0"
-let checksum = "0000000000000000000000000000000000000000000000000000000000000000"
+let version = "1.0.0"
+let checksum = "5754d55aae94ac244a952146b1595a6f18afbc8f955ff0af603616edbe4c062b"
 
 // Set VELOCE_LOCAL_CORE=1 to link the XCFramework produced by
 // scripts/build-xcframework.sh instead of the released one.
